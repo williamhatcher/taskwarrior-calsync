@@ -1,0 +1,5 @@
+# Never commit a real config: ICS links are secrets.
+config.toml
+__pycache__/
+*.pyc
+.venv/

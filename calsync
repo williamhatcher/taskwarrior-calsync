@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""calsync: import today's calendar meetings into Taskwarrior.
+
+Reads one or more iCal (ICS) feeds, and for every meeting that starts today
+creates a task tagged +meeting:
+
+    description  "10:30 AM Weekly lab standup"
+    due          meeting start   (sorts meetings by time, shows a countdown)
+    until        meeting end + linger_minutes  (task disappears after that)
+
+Rules:
+  * The same meeting on several calendars (same title + start time) becomes
+    one task.
+  * A meeting task you mark done (or delete) is never recreated.
+  * Meetings moved or cancelled during the day are removed or replaced.
+  * Leftover meeting tasks from earlier days are deleted (safety net).
+
+Usage:
+    calsync              import today's meetings
+    calsync --dry-run    show what would change, change nothing
+    calsync --verbose    also list skipped events and why
+    calsync --emails     list the attendee addresses your feeds use
+
+Config: ~/.config/calsync/config.toml  (override with CALSYNC_CONFIG)
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.request
+import uuid
+from collections import Counter
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import icalendar
+import recurring_ical_events
+
+CONFIG_PATH = Path(
+    os.environ.get("CALSYNC_CONFIG", Path.home() / ".config/calsync/config.toml")
+)
+TASK = os.environ.get("CALSYNC_TASK", "task")
+RC = ["rc.verbose=nothing", "rc.confirmation=off", "rc.hooks=off"]
+TW_FMT = "%Y%m%dT%H%M%SZ"
+# Fixed namespace so the same meeting always gets the same task UUID.
+NAMESPACE = uuid.UUID("3b8f6a52-1c7e-4d0a-9f3e-6c2a9b7d5e41")
+# Fields calsync owns. Anything else on a task (annotations, etc.) is kept.
+OWNED = ("description", "due", "until", "tags", "calkey")
+
+
+# ---------------------------------------------------------------- config
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        sys.exit(f"calsync: no config at {CONFIG_PATH}")
+    with open(CONFIG_PATH, "rb") as f:
+        cfg = tomllib.load(f)
+    if not cfg.get("feed"):
+        sys.exit("calsync: config has no [[feed]] entries")
+    ex = cfg.setdefault("exclude", {})
+    ex.setdefault("all_day", True)
+    ex.setdefault("free", True)
+    ex.setdefault("declined", True)
+    ex.setdefault("marker", "[notask]")
+    ex["titles"] = [re.compile(p) for p in ex.get("titles", [])]
+    cfg["me"] = {m.lower().strip() for m in cfg.get("me", [])}
+    cfg.setdefault("linger_minutes", 30)
+    tzname = cfg.get("timezone")
+    cfg["tz"] = ZoneInfo(tzname) if tzname else datetime.now().astimezone().tzinfo
+    return cfg
+
+
+# ---------------------------------------------------------------- feeds
+
+def fetch(url):
+    url = re.sub(r"^webcal://", "https://", url.strip())
+    req = urllib.request.Request(url, headers={"User-Agent": "calsync/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return icalendar.Calendar.from_ical(r.read())
+
+
+def to_local(value, tz):
+    """Datetime from an iCal property, in local time. None for all-day dates."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=tz) if value.tzinfo is None else value.astimezone(tz)
+    return None
+
+
+def attendees(ev):
+    a = ev.get("ATTENDEE")
+    if a is None:
+        return []
+    return a if isinstance(a, list) else [a]
+
+
+def address(att):
+    return str(att).lower().strip().removeprefix("mailto:")
+
+
+def skip_reason(ev, summary, cfg):
+    ex = cfg["exclude"]
+    if str(ev.get("STATUS", "")).upper() == "CANCELLED":
+        return "cancelled"
+    if ex["free"] and str(ev.get("TRANSP", "OPAQUE")).upper() == "TRANSPARENT":
+        return "shown as free"
+    marker = ex["marker"]
+    if marker and (marker in summary or marker in str(ev.get("DESCRIPTION", ""))):
+        return f"has {marker}"
+    for pat in ex["titles"]:
+        if pat.search(summary):
+            return f"title matches {pat.pattern!r}"
+    if ex["declined"]:
+        for att in attendees(ev):
+            if address(att) in cfg["me"]:
+                if str(att.params.get("PARTSTAT", "")).upper() == "DECLINED":
+                    return "declined"
+                break
+    return None
+
+
+def norm(title):
+    return re.sub(r"[\W_]+", " ", title.lower()).strip()
+
+
+def clock(dt):
+    h = dt.hour % 12 or 12
+    return f"{h:>2}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+def utc(dt):
+    return dt.astimezone(timezone.utc).strftime(TW_FMT)
+
+
+def todays_meetings(cfg, day, now, log):
+    """Returns ({uuid: task}, all_feeds_ok)."""
+    tz = cfg["tz"]
+    start = datetime.combine(day, time.min, tz)
+    end = start + timedelta(days=1)
+    linger = timedelta(minutes=cfg["linger_minutes"])
+    wanted, ok = {}, True
+
+    for feed in cfg["feed"]:
+        name = feed.get("name", feed["url"][:40])
+        tags = list(dict.fromkeys(["meeting", *feed.get("tags", [])]))
+        try:
+            cal = fetch(feed["url"])
+        except Exception as e:  # network, HTTP, parse errors
+            print(f"calsync: could not read feed {name!r}: {e}", file=sys.stderr)
+            ok = False
+            continue
+
+        for ev in recurring_ical_events.of(cal).between(start, end):
+            summary = " ".join(str(ev.get("SUMMARY", "")).split()) or "(no title)"
+            if "DTSTART" not in ev:
+                continue
+            s = to_local(ev["DTSTART"].dt, tz)
+
+            if s is None:  # all-day event
+                if cfg["exclude"]["all_day"]:
+                    log(f"skip [{name}] {summary}: all-day")
+                    continue
+                d = ev["DTSTART"].dt
+                if d != day:
+                    continue
+                s = datetime.combine(d, time.min, tz)
+                e = s + timedelta(days=1)
+                label = "All day"
+            else:
+                if s.date() != day:
+                    continue  # started yesterday, or overlaps from elsewhere
+                if "DTEND" in ev and to_local(ev["DTEND"].dt, tz):
+                    e = to_local(ev["DTEND"].dt, tz)
+                elif "DURATION" in ev:
+                    e = s + ev["DURATION"].dt
+                else:
+                    e = s
+                label = clock(s)
+
+            reason = skip_reason(ev, summary, cfg)
+            if reason:
+                log(f"skip [{name}] {label.strip()} {summary}: {reason}")
+                continue
+            if e + linger <= now:
+                log(f"skip [{name}] {label.strip()} {summary}: already over")
+                continue
+
+            key = f"{norm(summary)}|{s.isoformat()}"
+            uid = str(uuid.uuid5(NAMESPACE, key))
+            if uid in wanted:  # same meeting on another calendar
+                t = wanted[uid]
+                t["tags"] = list(dict.fromkeys(t["tags"] + tags))
+                log(f"dup  [{name}] {label.strip()} {summary}: already on another calendar")
+                continue
+            wanted[uid] = {
+                "uuid": uid,
+                "description": f"{label} {summary}",
+                "due": utc(s),
+                "until": utc(e + linger),
+                "tags": tags,
+                "calkey": key,
+            }
+    return wanted, ok
+
+
+# ---------------------------------------------------------------- taskwarrior
+
+def tw(*args, stdin=None):
+    r = subprocess.run([TASK, *RC, *args], input=stdin, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"task {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def existing_tasks():
+    out = tw("calkey.any:", "(", "status:pending", "or", "due.after:yesterday", ")", "export")
+    out = out.strip()
+    if not out:
+        return {}
+    if not out.startswith("["):  # Taskwarrior 2.x may print one object per line
+        out = "[" + ",".join(l for l in out.splitlines() if l.strip()) + "]"
+    return {t["uuid"]: t for t in json.loads(out)}
+
+
+def differs(old, new):
+    for k in OWNED:
+        a, b = old.get(k), new.get(k)
+        if k == "tags":
+            a, b = sorted(a or []), sorted(b or [])
+        if a != b:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- main
+
+def show_emails(cfg):
+    for feed in cfg["feed"]:
+        name = feed.get("name", "feed")
+        try:
+            cal = fetch(feed["url"])
+        except Exception as e:
+            print(f"{name}: could not read feed: {e}")
+            continue
+        counts = Counter(
+            address(a) for ev in cal.walk("VEVENT") for a in attendees(ev)
+        )
+        print(f"{name}: most common attendee addresses (yours should be near the top)")
+        for addr, n in counts.most_common(8):
+            mark = "  <- in your config" if addr in cfg["me"] else ""
+            print(f"  {n:5d}  {addr}{mark}")
+        if not counts:
+            print("  (no attendees in this feed: check its sharing level)")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Import today's meetings into Taskwarrior.")
+    p.add_argument("-n", "--dry-run", action="store_true", help="change nothing, show the plan")
+    p.add_argument("-v", "--verbose", action="store_true", help="list skipped events")
+    p.add_argument("--emails", action="store_true", help="list attendee addresses in your feeds")
+    p.add_argument("--date", help="preview another day (YYYY-MM-DD); implies --dry-run")
+    args = p.parse_args()
+
+    cfg = load_config()
+    if args.emails:
+        show_emails(cfg)
+        return 0
+
+    tz = cfg["tz"]
+    now = datetime.now(tz)
+    day = date.fromisoformat(args.date) if args.date else now.date()
+    if args.date:
+        args.dry_run = True
+    log = print if (args.verbose or args.dry_run) else (lambda *a: None)
+
+    wanted, feeds_ok = todays_meetings(cfg, day, now, log)
+    have = existing_tasks()
+    day_start = datetime.combine(now.date(), time.min, tz)
+
+    changes, added, updated, removed = [], [], [], []
+    for uid, new in wanted.items():
+        old = have.get(uid)
+        if old is None:
+            new = {**new, "status": "pending", "entry": utc(now)}
+            changes.append(new)
+            added.append(new["description"])
+        elif old["status"] in ("completed", "deleted"):
+            continue  # done stays done
+        elif differs(old, new):
+            changes.append({**old, **new})
+            updated.append(new["description"])
+
+    for uid, old in have.items():
+        if old["status"] != "pending" or uid in wanted:
+            continue
+        due = datetime.strptime(old["due"], TW_FMT).replace(tzinfo=timezone.utc)
+        stale = due < day_start                      # left over from an earlier day
+        gone = feeds_ok and not args.date and not stale  # moved/cancelled/excluded today
+        if stale or gone:
+            changes.append({**old, "status": "deleted", "end": utc(now)})
+            removed.append(old["description"])
+
+    if not feeds_ok:
+        print("calsync: a feed failed, so no meetings were removed this run", file=sys.stderr)
+
+    for label, items in (("add", added), ("update", updated), ("remove", removed)):
+        for d in items:
+            log(f"{label:6} {d}")
+
+    if args.dry_run:
+        print(f"dry run: {len(wanted)} meeting(s) on {day}, "
+              f"{len(added)} to add, {len(updated)} to update, {len(removed)} to remove")
+        return 0
+
+    if changes:
+        tw("import", "-", stdin=json.dumps(changes))
+    print(f"calsync: {len(wanted)} meeting(s) today; "
+          f"{len(added)} added, {len(updated)} updated, {len(removed)} removed")
+    return 0 if feeds_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

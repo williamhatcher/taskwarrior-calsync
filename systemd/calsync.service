@@ -1,0 +1,10 @@
+[Unit]
+Description=Import today's calendar meetings into Taskwarrior
+
+[Service]
+Type=oneshot
+# The leading "-" means a calendar problem never stops a later step.
+ExecStart=-%h/.local/bin/calsync
+# SYNC: pushes the new meeting tasks to your Taskwarrior sync server.
+# install.sh --no-sync removes this line.
+ExecStart=@TASK@ rc.verbose=nothing sync

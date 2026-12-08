@@ -1,0 +1,50 @@
+# calsync config: ~/.config/calsync/config.toml
+# Keep this file private (chmod 600). Each ICS link works like a password:
+# anyone who has it can read that calendar.
+
+# Time zone for "today" and the times shown in task descriptions.
+# Leave commented out to use your system's time zone.
+# timezone = "America/Chicago"
+
+# A meeting task disappears this many minutes after the meeting ends.
+linger_minutes = 30
+
+# Your email addresses, used to skip invites you declined.
+# List every address you might appear as (work aliases, personal address).
+# Run `calsync --emails` to see which addresses your feeds actually use.
+me = [
+  "you@work.example",
+  "you@gmail.com",
+]
+
+# One [[feed]] block per calendar. When the same meeting (same title and
+# start time) is on several calendars, it becomes one task with the tags of
+# all of them. The title is taken from the first feed listed here.
+
+[[feed]]
+name = "outlook"
+# Outlook on the web: Settings > Calendar > Shared calendars > Publish a
+# calendar. Choose "Can view all details", then copy the ICS link.
+url = "https://outlook.office365.com/owa/calendar/[unique-id]/calendar.ics"
+tags = ["meeting", "work"]
+
+[[feed]]
+name = "google"
+# Google Calendar: Settings > your calendar > "Secret address in iCal format"
+url = "https://calendar.google.com/calendar/ical/[unique-id]/basic.ics"
+tags = ["meeting"]
+
+[exclude]
+all_day  = true        # skip all-day events (holidays, OOO, deadlines)
+free     = true        # skip events shown as "free"
+declined = true        # skip invites you declined (needs `me` above)
+marker   = "[notask]"  # skip events with this in the title or description
+
+# Skip events whose title matches any of these regular expressions.
+# (?i) makes a pattern case-insensitive. Single quotes keep backslashes as-is.
+titles = [
+  '(?i)^lunch\b',
+  '(?i)focus time',
+  '(?i)\bOOO\b',
+  '(?i)^cancel+ed:',
+]
