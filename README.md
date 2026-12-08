@@ -194,6 +194,20 @@ systemctl --user disable --now calsync.timer # stop running automatically
 
 To keep it running while you're logged out: `loginctl enable-linger $USER`.
 
+## Why not syncall?
+
+[syncall](https://github.com/bergercookie/syncall) is great for putting your
+*tasks* on your *calendar*. calsync does the opposite: it puts today's
+*meetings* in your task list.
+
+- **Read-only.** syncall syncs both ways, so completing or deleting a task can
+  change or delete the real meeting. calsync never writes to your calendars.
+- **Works with Outlook/Teams.** syncall covers Google and CalDAV. calsync works
+  with any calendar that publishes an ICS link.
+- **Short-lived.** Only today's meetings are imported, and each one disappears
+  after it ends.
+- **No OAuth setup.** You only need your calendar's ICS link.
+
 ## Troubleshooting
 
 **A meeting is missing.** Run `calsync --dry-run -v`. Every skipped event is listed with the reason. Check that the meeting really is today (Outlook's date picker makes it easy to land on next week), and use `--date` to look at other days.
