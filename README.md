@@ -198,7 +198,7 @@ To keep it running while you're logged out: `loginctl enable-linger $USER`.
 
 [syncall](https://github.com/bergercookie/syncall) is great for putting your
 *tasks* on your *calendar*. calsync does the opposite: it puts today's
-*meetings* in your task list.
+*meetings* in your task list. syncall is great if you want bidirectional support - this is just a bit different!
 
 - **Read-only.** syncall syncs both ways, so completing or deleting a task can
   change or delete the real meeting. calsync never writes to your calendars.
