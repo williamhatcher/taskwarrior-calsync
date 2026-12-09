@@ -5,11 +5,11 @@ Put today's calendar meetings at the top of your [Taskwarrior](https://taskwarri
 calsync reads your calendars (Outlook/Teams, Google, or anything that publishes an iCal/ICS link) and turns each of today's meetings into a task. Run `task` in the morning and your meetings are right there, in order, above everything else:
 
 ```
-ID  Tag           Due    Until  Description                         Urg
- 4  meeting work  59min  2h      6:46 PM Thesis meeting w/ advisor   110
- 5  meeting work  1h     2h      6:51 PM Project sync                110
- 3  meeting work  6h     6h     11:50 PM Weekly lab standup          110
- 1                6h            regular task                        8.68
+ID  Tag           S     Due    Until  Description                         Urg
+ 4  meeting work  2h    59min  2h      6:46 PM Thesis meeting w/ advisor   110
+ 5  meeting work  2h    1h     2h      6:51 PM Project sync                110
+ 3  meeting work  6h    6h     6h     11:50 PM Weekly lab standup          110
+ 1                      6h            regular task                        8.68
 ```
 
 Each meeting task disappears 30 minutes after the meeting ends.
@@ -24,6 +24,7 @@ For every meeting that **starts today**, calsync creates a task:
 | tags | `+meeting` plus any tags you set per calendar | e.g. `+work` for your work calendar |
 | due | meeting start | sorts meetings by time and shows a countdown |
 | until | meeting end + 30 min | Taskwarrior hides the task after this |
+| scheduled | meeting end + 30 min | Prevents more urgent tasks nag |
 
 The installer sets `urgency.user.tag.meeting.coefficient=100`, so meetings sort above everything else in the default report.
 

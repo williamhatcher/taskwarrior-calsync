@@ -50,7 +50,7 @@ TW_FMT = "%Y%m%dT%H%M%SZ"
 # Fixed namespace so the same meeting always gets the same task UUID.
 NAMESPACE = uuid.UUID("3b8f6a52-1c7e-4d0a-9f3e-6c2a9b7d5e41")
 # Fields calsync owns. Anything else on a task (annotations, etc.) is kept.
-OWNED = ("description", "due", "until", "tags", "calkey")
+OWNED = ("description", "due", "until", "scheduled", "tags", "calkey")
 
 
 # ---------------------------------------------------------------- config
@@ -201,6 +201,7 @@ def todays_meetings(cfg, day, now, log):
                 "description": f"{label} {summary}",
                 "due": utc(s),
                 "until": utc(e + linger),
+                "scheduled": utc(e + linger),
                 "tags": tags,
                 "calkey": key,
             }
